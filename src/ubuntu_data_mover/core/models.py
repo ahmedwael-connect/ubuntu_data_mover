@@ -90,7 +90,7 @@ MODULE_META: dict[BackupModuleId, ModuleMeta] = {
     BackupModuleId.SYSTEM_GNOME: ModuleMeta(
         id=BackupModuleId.SYSTEM_GNOME,
         title="GNOME & System Settings",
-        description="Safe dconf settings, /etc/hosts, Wi-Fi profiles, crontab, custom systemd units",
+        description="Safe dconf settings, /etc/hosts, Wi-Fi profiles, crontab, custom systemd units, /usr/local/bin CLI tools",
         requires_root_backup=True,
         requires_root_restore=True,
         default_enabled=True,

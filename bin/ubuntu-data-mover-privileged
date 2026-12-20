@@ -59,6 +59,8 @@ def _cmd_backup_sysconfig(_args: argparse.Namespace) -> int:
         "etc/NetworkManager/system-connections",
         "etc/apt/sources.list.d",
         "etc/apt/keyrings",
+        "usr/local/bin",
+        "usr/local/lib/node_modules",
     ]:
         if Path("/" + rel).exists():
             candidates.append(rel)
@@ -117,7 +119,13 @@ def _cmd_restore_sysconfig(args: argparse.Namespace) -> int:
             if proc.returncode != 0:
                 return proc.returncode
 
-            for rel in ("etc/hosts", "etc/NetworkManager/system-connections", "etc/systemd/system"):
+            for rel in (
+                "etc/hosts",
+                "etc/NetworkManager/system-connections",
+                "etc/systemd/system",
+                "usr/local/bin",
+                "usr/local/lib/node_modules",
+            ):
                 src = tpath / rel
                 dst = Path("/") / rel
                 if src.is_file():

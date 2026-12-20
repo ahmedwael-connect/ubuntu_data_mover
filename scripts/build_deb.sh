@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.1.0"
+VERSION="1.1.1"
 PKG="ubuntu-data-mover"
 ARCH="all"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/udm_deb_XXXXXX")"

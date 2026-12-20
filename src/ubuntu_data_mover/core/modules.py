@@ -817,7 +817,7 @@ def restore_system_gnome(
                 with sys_tar.open("rb") as fh:
                     p = subprocess.run(cmd, stdin=fh, capture_output=True, check=False)
                 if p.returncode == 0:
-                    log("Restored /etc/hosts, Wi-Fi profiles, and custom systemd units.")
+                    log("Restored /etc/hosts, Wi-Fi profiles, custom systemd units, and /usr/local/bin CLI tools.")
                     if apt_ref_dir and apt_ref_dir.exists():
                         log(f"Saved Ubuntu 24 APT sources for safe reference in {apt_ref_dir}")
                 else:

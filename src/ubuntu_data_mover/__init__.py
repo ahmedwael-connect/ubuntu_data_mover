@@ -1,6 +1,6 @@
 """Ubuntu Data Mover package metadata and constants."""
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 MAGIC_ID = "ubuntu-data-mover-v1"
 SCHEMA_VERSION = 1
 BACKUPS_DIR_NAME = "UbuntuDataMover_Backups"
