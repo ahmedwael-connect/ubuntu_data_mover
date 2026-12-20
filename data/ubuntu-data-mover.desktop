@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ubuntu Data Mover
+Comment=Safely back up and restore Ubuntu data, SSH keys, configs, packages, and databases
+Exec=/usr/bin/ubuntu-data-mover
+Icon=ubuntu-data-mover
+Terminal=false
+Categories=System;Utility;Archiving;
+Keywords=backup;restore;migration;ubuntu;hdd;ssh;
+StartupNotify=true
+StartupWMClass=com.ubuntudatamover.App

@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Allowlisted privileged helper for Ubuntu Data Mover (invoked via pkexec).
+
+Streams data over stdout/stdin so the unprivileged parent handles compression,
+encryption (with UDM_PASSPHRASE), SHA-256 hashing, and writing to the HDD.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+
+def _cmd_dump_postgres(_args: argparse.Namespace) -> int:
+    if not shutil.which("pg_dumpall"):
+        print("pg_dumpall not found", file=sys.stderr)
+        return 1
+    proc = subprocess.run(
+        ["su", "-", "postgres", "-c", "pg_dumpall"],
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        check=False,
+    )
+    return proc.returncode
+
+
+def _cmd_restore_postgres(_args: argparse.Namespace) -> int:
+    if not shutil.which("psql"):
+        print("psql not found", file=sys.stderr)
+        return 1
+    # Ensure PostgreSQL service is running if systemd is present
+    if shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "start", "postgresql"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    proc = subprocess.run(
+        ["su", "-", "postgres", "-c", "psql -v ON_ERROR_STOP=0 -f -"],
+        stdin=sys.stdin,
+        stdout=sys.stderr,  # keep stdout clean for structured summary if needed
+        stderr=sys.stderr,
+        check=False,
+    )
+    return proc.returncode
+
+
+def _cmd_backup_sysconfig(_args: argparse.Namespace) -> int:
+    candidates: list[str] = []
+    for rel in [
+        "etc/hosts",
+        "etc/NetworkManager/system-connections",
+        "etc/apt/sources.list.d",
+        "etc/apt/keyrings",
+    ]:
+        if Path("/" + rel).exists():
+            candidates.append(rel)
+
+    systemd_dir = Path("/etc/systemd/system")
+    if systemd_dir.is_dir():
+        for entry in sorted(systemd_dir.iterdir()):
+            if entry.is_symlink():
+                continue
+            if entry.is_file() and entry.suffix in (".service", ".timer", ".mount", ".socket"):
+                candidates.append(str(entry).lstrip("/"))
+
+    if not candidates:
+        # Emit an empty valid tar archive to stdout
+        proc = subprocess.run(
+            ["tar", "-cf", "-", "-T", "/dev/null"],
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+            check=False,
+        )
+        return proc.returncode
+
+    proc = subprocess.run(
+        ["tar", "-C", "/", "--warning=no-file-changed", "-cf", "-", *candidates],
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        check=False,
+    )
+    return 0 if proc.returncode in (0, 1) else proc.returncode
+
+
+def _cmd_restore_sysconfig(_args: argparse.Namespace) -> int:
+    # Snapshot existing /etc/hosts before extracting
+    hosts = Path("/etc/hosts")
+    if hosts.is_file():
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_dir = Path(f"/var/backups/ubuntu-data-mover-{stamp}")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(hosts, backup_dir / "hosts.bak")
+
+    proc = subprocess.run(
+        ["tar", "-C", "/", "--no-overwrite-dir", "-xf", "-"],
+        stdin=sys.stdin,
+        stdout=sys.stderr,
+        stderr=sys.stderr,
+        check=False,
+    )
+
+    nm_dir = Path("/etc/NetworkManager/system-connections")
+    if nm_dir.is_dir():
+        for entry in nm_dir.iterdir():
+            if entry.is_file():
+                try:
+                    os.chmod(entry, 0o600)
+                except OSError:
+                    pass
+    if shutil.which("nmcli"):
+        subprocess.run(
+            ["nmcli", "connection", "reload"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return proc.returncode
+
+
+def _cmd_backup_docker_volumes(args: argparse.Namespace) -> int:
+    raw = (args.volumes or "").strip()
+    if not raw:
+        proc = subprocess.run(["tar", "-cf", "-", "-T", "/dev/null"], stdout=sys.stdout, check=False)
+        return proc.returncode
+
+    vol_names = [v.strip() for v in raw.split(",") if v.strip()]
+    base = Path("/var/lib/docker/volumes")
+    rel_paths: list[str] = []
+    for name in vol_names:
+        # Strict validation: prevent path traversal
+        if "/" in name or "\\" in name or name in (".", ".."):
+            print(f"Skipping invalid volume name: {name}", file=sys.stderr)
+            continue
+        data_dir = base / name / "_data"
+        if data_dir.exists():
+            rel_paths.append(f"{name}/_data")
+
+    if not rel_paths:
+        proc = subprocess.run(["tar", "-cf", "-", "-T", "/dev/null"], stdout=sys.stdout, check=False)
+        return proc.returncode
+
+    proc = subprocess.run(
+        ["tar", "-C", str(base), "--warning=no-file-changed", "-cf", "-", *rel_paths],
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+        check=False,
+    )
+    return 0 if proc.returncode in (0, 1) else proc.returncode
+
+
+def _cmd_restore_docker_volumes(args: argparse.Namespace) -> int:
+    base = Path("/var/lib/docker/volumes")
+    if not base.exists():
+        print("Docker volumes directory /var/lib/docker/volumes does not exist", file=sys.stderr)
+        return 1
+
+    raw = (args.volumes or "").strip()
+    if raw and shutil.which("docker"):
+        for name in [v.strip() for v in raw.split(",") if v.strip()]:
+            if "/" in name or "\\" in name or name in (".", ".."):
+                continue
+            subprocess.run(
+                ["docker", "volume", "create", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+    proc = subprocess.run(
+        ["tar", "-C", str(base), "-xf", "-"],
+        stdin=sys.stdin,
+        stdout=sys.stderr,
+        stderr=sys.stderr,
+        check=False,
+    )
+    return proc.returncode
+
+
+def _cmd_install_apt_packages(args: argparse.Namespace) -> int:
+    list_file = Path(args.list_file)
+    if not list_file.is_file():
+        print(f"Package list file not found: {list_file}", file=sys.stderr)
+        return 1
+
+    packages = [line.strip() for line in list_file.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+    installed: list[str] = []
+    skipped: list[str] = []
+
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    subprocess.run(["apt-get", "update"], env=env, stdout=sys.stderr, stderr=sys.stderr, check=False)
+
+    # First check which packages exist in apt-cache to keep reinstall fast and clean
+    available_pkgs: list[str] = []
+    for pkg in packages:
+        probe = subprocess.run(
+            ["apt-cache", "show", pkg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if probe.returncode == 0:
+            available_pkgs.append(pkg)
+        else:
+            skipped.append(pkg)
+
+    if available_pkgs:
+        # Try batch install first
+        batch = subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends", *available_pkgs],
+            env=env,
+            stdout=sys.stderr,
+            stderr=sys.stderr,
+            check=False,
+        )
+        if batch.returncode == 0:
+            installed.extend(available_pkgs)
+        else:
+            # Fallback to per-package best-effort install
+            for pkg in available_pkgs:
+                single = subprocess.run(
+                    ["apt-get", "install", "-y", "--no-install-recommends", pkg],
+                    env=env,
+                    stdout=sys.stderr,
+                    stderr=sys.stderr,
+                    check=False,
+                )
+                if single.returncode == 0:
+                    installed.append(pkg)
+                else:
+                    skipped.append(pkg)
+
+    print(json.dumps({"installed": installed, "skipped": skipped}))
+    return 0
+
+
+def _cmd_install_snaps(args: argparse.Namespace) -> int:
+    list_file = Path(args.list_file)
+    if not list_file.is_file():
+        print(f"Snap list file not found: {list_file}", file=sys.stderr)
+        return 1
+    if not shutil.which("snap"):
+        print(json.dumps({"installed": [], "skipped": ["snapd not available"]}))
+        return 0
+
+    items = json.loads(list_file.read_text(encoding="utf-8"))
+    installed: list[str] = []
+    skipped: list[str] = []
+
+    for item in items:
+        name = item.get("name", "").strip()
+        if not name:
+            continue
+        cmd = ["snap", "install", name]
+        if item.get("classic"):
+            cmd.append("--classic")
+        proc = subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr, check=False)
+        if proc.returncode == 0:
+            installed.append(name)
+        else:
+            skipped.append(name)
+
+    print(json.dumps({"installed": installed, "skipped": skipped}))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Ubuntu Data Mover privileged helper")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("dump-postgres")
+    sub.add_parser("restore-postgres")
+    sub.add_parser("backup-sysconfig")
+    sub.add_parser("restore-sysconfig")
+
+    p_bvol = sub.add_parser("backup-docker-volumes")
+    p_bvol.add_argument("--volumes", default="")
+
+    p_rvol = sub.add_parser("restore-docker-volumes")
+    p_rvol.add_argument("--volumes", default="")
+
+    p_apt = sub.add_parser("install-apt-packages")
+    p_apt.add_argument("--list-file", required=True)
+
+    p_snap = sub.add_parser("install-snaps")
+    p_snap.add_argument("--list-file", required=True)
+
+    args = parser.parse_args()
+    handlers = {
+        "dump-postgres": _cmd_dump_postgres,
+        "restore-postgres": _cmd_restore_postgres,
+        "backup-sysconfig": _cmd_backup_sysconfig,
+        "restore-sysconfig": _cmd_restore_sysconfig,
+        "backup-docker-volumes": _cmd_backup_docker_volumes,
+        "restore-docker-volumes": _cmd_restore_docker_volumes,
+        "install-apt-packages": _cmd_install_apt_packages,
+        "install-snaps": _cmd_install_snaps,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
