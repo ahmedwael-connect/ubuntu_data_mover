@@ -134,6 +134,7 @@ class BackupManifest:
     encrypted: bool
     exclusions: dict[str, Any]
     modules: list[ModuleRecord]
+    source_shell: str = ""
     magic_id: str = MAGIC_ID
     schema_version: int = SCHEMA_VERSION
     backup_dir: Optional[Path] = field(default=None, repr=False)
@@ -155,6 +156,7 @@ class BackupManifest:
             "source_hostname": self.source_hostname,
             "source_username": self.source_username,
             "source_uid": self.source_uid,
+            "source_shell": self.source_shell,
             "encrypted": self.encrypted,
             "exclusions": self.exclusions,
             "modules": [asdict(m) for m in self.modules],
@@ -187,6 +189,7 @@ class BackupManifest:
             source_hostname=str(raw.get("source_hostname", "")),
             source_username=str(raw.get("source_username", "")),
             source_uid=int(raw.get("source_uid", 1000)),
+            source_shell=str(raw.get("source_shell", "")),
             encrypted=bool(raw.get("encrypted", False)),
             exclusions=dict(raw.get("exclusions", {})),
             modules=modules,
@@ -219,9 +222,11 @@ class BackupOptions:
     modules: list[BackupModuleId]
     exclude_caches: bool = True
     exclude_dev_artifacts: bool = False
+    custom_excludes: list[str] = field(default_factory=list)
     encrypt: bool = False
     passphrase: str = ""
     copy_tool_bundle: bool = True
+    verify_after_backup: bool = True
     source_home: Optional[Path] = None
     skip_privileged: bool = False
 

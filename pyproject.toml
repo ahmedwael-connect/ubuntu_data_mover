@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ubuntu-data-mover"
-version = "1.0.0"
+version = "1.1.0"
 description = "Safe, modular Ubuntu 24.04 to 26.04 migration tool with GTK 4 / Libadwaita UI"
 requires-python = ">=3.10"
 dependencies = []

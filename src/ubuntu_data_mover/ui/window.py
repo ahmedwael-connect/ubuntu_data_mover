@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -21,7 +22,7 @@ from ubuntu_data_mover.core.models import (
     RestoreOptions,
     format_bytes,
 )
-from ubuntu_data_mover.core.modules import estimate_module_sizes
+from ubuntu_data_mover.core.modules import classify_home_entries, estimate_module_sizes
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -31,18 +32,22 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._drives: list[DriveInfo] = []
         self._custom_paths: list[Path] = []
+        self._custom_excludes: set[str] = set()
         self._selected_drive: Optional[DriveInfo] = None
         self._selected_backup: Optional[BackupManifest] = None
         self._last_seen_backup_ids: set[str] = set()
         self._cancel_event: Optional[threading.Event] = None
         self._is_running = False
+        self._updating_drives = False
+        self._op_start_time = 0.0
+        self._last_progress_emit = 0.0
         self._last_result: Optional[OperationResult] = None
 
         self._backup_switches: dict[BackupModuleId, Adw.SwitchRow] = {}
         self._restore_switches: dict[str, Adw.SwitchRow] = {}
 
         self._build_ui()
-        self._watcher = DriveWatcher(self._refresh_drives)
+        self._watcher = DriveWatcher(lambda: self._refresh_drives(auto_switch=True))
         self._watcher.start()
         self.connect("close-request", self._on_close)
 
@@ -177,6 +182,23 @@ class MainWindow(Adw.ApplicationWindow):
         self._exclude_dev_row.set_active(False)
         opt_group.add(self._exclude_dev_row)
 
+        self._custom_exclude_row = Adw.ActionRow(
+            title="Custom folder exclusions",
+            subtitle="All remaining home & dotfile folders included",
+        )
+        preview_btn = Gtk.Button(label="Preview & Exclude…")
+        preview_btn.set_valign(Gtk.Align.CENTER)
+        preview_btn.connect("clicked", self._on_open_exclude_dialog)
+        self._custom_exclude_row.add_suffix(preview_btn)
+        opt_group.add(self._custom_exclude_row)
+
+        self._verify_after_row = Adw.SwitchRow(
+            title="Verify backup integrity after writing",
+            subtitle="Reads every archive back from the drive and verifies SHA-256 before finishing",
+        )
+        self._verify_after_row.set_active(True)
+        opt_group.add(self._verify_after_row)
+
         self._copy_tool_row = Adw.SwitchRow(
             title="Copy Ubuntu Data Mover onto the drive",
             subtitle="Places the .deb installer and offline runnable tool in UbuntuDataMover_Tool/ for Ubuntu 26",
@@ -218,9 +240,11 @@ class MainWindow(Adw.ApplicationWindow):
             title="No Backup Detected",
             description="Connect the external drive containing your Ubuntu Data Mover backup, or click 'Choose Folder…' above.",
         )
+        self._restore_empty.set_vexpand(True)
         wrapper.append(self._restore_empty)
 
         self._restore_prefs = Adw.PreferencesPage()
+        self._restore_prefs.set_vexpand(True)
         self._restore_prefs.set_visible(False)
 
         # Backup selector group
@@ -268,16 +292,24 @@ class MainWindow(Adw.ApplicationWindow):
         safety_group.add(self._rollback_row)
         self._restore_prefs.add(safety_group)
 
-        # Action button
+        # Action buttons
         r_action = Adw.PreferencesGroup()
+        r_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, halign=Gtk.Align.CENTER)
+        r_btn_box.set_margin_top(6)
+        r_btn_box.set_margin_bottom(18)
+
+        self._verify_backup_btn = Gtk.Button(label="Verify Backup Integrity")
+        self._verify_backup_btn.add_css_class("pill")
+        self._verify_backup_btn.connect("clicked", self._on_verify_backup)
+        r_btn_box.append(self._verify_backup_btn)
+
         self._start_restore_btn = Gtk.Button(label="Start Safe Restore")
         self._start_restore_btn.add_css_class("suggested-action")
         self._start_restore_btn.add_css_class("pill")
-        self._start_restore_btn.set_halign(Gtk.Align.CENTER)
-        self._start_restore_btn.set_margin_top(6)
-        self._start_restore_btn.set_margin_bottom(18)
         self._start_restore_btn.connect("clicked", self._on_start_restore)
-        r_action.add(self._start_restore_btn)
+        r_btn_box.append(self._start_restore_btn)
+
+        r_action.add(r_btn_box)
         self._restore_prefs.add(r_action)
 
         wrapper.append(self._restore_prefs)
@@ -342,29 +374,37 @@ class MainWindow(Adw.ApplicationWindow):
         prev_mount = str(self._selected_drive.mountpoint) if self._selected_drive else None
         self._drives = list_external_drives(include_custom_paths=self._custom_paths)
 
-        self._drive_model.splice(0, self._drive_model.get_n_items(), [])
-        if not self._drives:
-            self._drive_model.append("No external drive detected — plug in your HDD or choose a folder")
-            self._selected_drive = None
-            self._space_label.set_label("")
-            self._start_backup_btn.set_sensitive(False)
-            self._update_detected_backups_ui(auto_switch=False)
-            return
+        self._updating_drives = True
+        try:
+            self._drive_model.splice(0, self._drive_model.get_n_items(), [])
+            if not self._drives:
+                self._drive_model.append("No external drive detected — plug in your HDD or choose a folder")
+                self._drive_dropdown.set_sensitive(False)
+                self._selected_drive = None
+                self._space_label.set_label("")
+                self._start_backup_btn.set_sensitive(False)
+                self._update_detected_backups_ui(auto_switch=False)
+                return
 
-        selected_idx = 0
-        for idx, d in enumerate(self._drives):
-            suffix = f" — {len(d.detected_backups)} backup(s)" if d.detected_backups else ""
-            self._drive_model.append(f"{d.display_name} [{d.mountpoint}]{suffix}")
-            if prev_mount and str(d.mountpoint) == prev_mount:
-                selected_idx = idx
-            elif not prev_mount and d.detected_backups:
-                selected_idx = idx
+            self._drive_dropdown.set_sensitive(True)
+            selected_idx = 0
+            for idx, d in enumerate(self._drives):
+                suffix = f" — {len(d.detected_backups)} backup(s)" if d.detected_backups else ""
+                self._drive_model.append(f"{d.display_name} [{d.mountpoint}]{suffix}")
+                if prev_mount and str(d.mountpoint) == prev_mount:
+                    selected_idx = idx
+                elif not prev_mount and d.detected_backups:
+                    selected_idx = idx
 
-        self._drive_dropdown.set_selected(selected_idx)
-        self._selected_drive = self._drives[selected_idx]
+            self._drive_dropdown.set_selected(selected_idx)
+            self._selected_drive = self._drives[selected_idx]
+        finally:
+            self._updating_drives = False
         self._update_drive_status(auto_switch=auto_switch)
 
     def _on_drive_selected(self, *_args) -> None:
+        if self._updating_drives:
+            return
         idx = self._drive_dropdown.get_selected()
         if 0 <= idx < len(self._drives):
             self._selected_drive = self._drives[idx]
@@ -463,11 +503,75 @@ class MainWindow(Adw.ApplicationWindow):
                 self._drive_dropdown.set_selected(idx)
                 break
 
+    def _on_open_exclude_dialog(self, *_args) -> None:
+        home_dir = Path.home()
+        classified = classify_home_entries(
+            home_dir,
+            exclude_caches=self._exclude_caches_row.get_active(),
+            custom_excludes=[],
+        )
+
+        dlg = Adw.Window(
+            transient_for=self,
+            modal=True,
+            title="Preview & Exclude Folders",
+            default_width=520,
+            default_height=540,
+        )
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        dlg.set_content(root)
+
+        hdr = Adw.HeaderBar()
+        done_btn = Gtk.Button(label="Done")
+        done_btn.add_css_class("suggested-action")
+        done_btn.connect("clicked", lambda *_: dlg.close())
+        hdr.pack_end(done_btn)
+        root.append(hdr)
+
+        page = Adw.PreferencesPage()
+        page.set_vexpand(True)
+        root.append(page)
+
+        for mod_id, group_title in (
+            (BackupModuleId.HOME_FILES, "Personal & Workspace Folders"),
+            (BackupModuleId.DOTFILES_DEV, "Dotfiles & AI/IDE Configs"),
+        ):
+            grp = Adw.PreferencesGroup(title=group_title)
+            names = classified.get(mod_id, [])
+            if not names:
+                grp.add(Adw.ActionRow(title="No items found"))
+            for name in names:
+                row = Adw.SwitchRow(title=name)
+                row.set_active(name not in self._custom_excludes)
+
+                def _on_toggle(sw: Adw.SwitchRow, _pspec, _name: str = name) -> None:
+                    if sw.get_active():
+                        self._custom_excludes.discard(_name)
+                    else:
+                        self._custom_excludes.add(_name)
+                    self._update_custom_exclude_subtitle()
+
+                row.connect("notify::active", _on_toggle)
+                grp.add(row)
+            page.add(grp)
+
+        dlg.connect("close-request", lambda *_: (self._start_size_estimation(), False)[1])
+        dlg.present()
+
+    def _update_custom_exclude_subtitle(self) -> None:
+        if not self._custom_excludes:
+            self._custom_exclude_row.set_subtitle("All remaining home & dotfile folders included")
+        else:
+            names = sorted(self._custom_excludes)
+            preview = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
+            self._custom_exclude_row.set_subtitle(f"Excluding {len(names)} item(s): {preview}")
+
     def _start_size_estimation(self) -> None:
         exclude_caches = self._exclude_caches_row.get_active()
+        custom = list(self._custom_excludes)
 
         def _worker() -> None:
-            est = estimate_module_sizes(Path.home(), exclude_caches=exclude_caches)
+            est = estimate_module_sizes(Path.home(), exclude_caches=exclude_caches, custom_excludes=custom)
             GLib.idle_add(self._apply_size_estimates, est)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -508,9 +612,11 @@ class MainWindow(Adw.ApplicationWindow):
             modules=selected_mods,
             exclude_caches=self._exclude_caches_row.get_active(),
             exclude_dev_artifacts=self._exclude_dev_row.get_active(),
+            custom_excludes=sorted(self._custom_excludes),
             encrypt=encrypt,
             passphrase=passphrase,
             copy_tool_bundle=self._copy_tool_row.get_active(),
+            verify_after_backup=self._verify_after_row.get_active(),
         )
         self._begin_operation("Backing Up System Data…")
         engine = BackupEngine(cancel_event=self._cancel_event)
@@ -518,7 +624,29 @@ class MainWindow(Adw.ApplicationWindow):
         def _worker() -> None:
             res = engine.run(
                 options,
-                progress_cb=lambda f, s: GLib.idle_add(self._update_progress, f, s),
+                progress_cb=self._throttled_progress_cb,
+                log_cb=lambda msg: GLib.idle_add(self._append_log, msg),
+            )
+            GLib.idle_add(self._finish_operation, res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_verify_backup(self, *_args) -> None:
+        if self._is_running or self._selected_backup is None or self._selected_backup.backup_dir is None:
+            return
+        passphrase = self._restore_pass_row.get_text()
+        if self._selected_backup.encrypted and not passphrase:
+            self._toast("Enter the passphrase to verify this encrypted backup.")
+            return
+
+        bdir = self._selected_backup.backup_dir
+        self._begin_operation("Verifying Backup Integrity…")
+        engine = RestoreEngine(cancel_event=self._cancel_event)
+
+        def _worker() -> None:
+            res = engine.verify_backup(
+                bdir,
+                passphrase=passphrase,
                 log_cb=lambda msg: GLib.idle_add(self._append_log, msg),
             )
             GLib.idle_add(self._finish_operation, res)
@@ -549,21 +677,52 @@ class MainWindow(Adw.ApplicationWindow):
             verify_checksums=self._verify_checksums_row.get_active(),
             create_rollback_snapshot=self._rollback_row.get_active(),
         )
+        rollback_txt = "ON (saved in ~/.ubuntu-mover-pre-restore/)" if options.create_rollback_snapshot else "OFF"
+        dialog = Adw.MessageDialog(
+            transient_for=self,
+            heading="Confirm Safe Restore",
+            body=(
+                f"Restore {len(selected_mods)} module(s) from '{self._selected_backup.backup_id}' "
+                f"into {Path.home()}?\n\n"
+                f"• SHA-256 verification: {'ON' if options.verify_checksums else 'OFF'}\n"
+                f"• Pre-restore rollback snapshot: {rollback_txt}"
+            ),
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("restore", "Restore Now")
+        dialog.set_response_appearance("restore", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, resp: self._execute_restore(options) if resp == "restore" else None)
+        dialog.present()
+
+    def _execute_restore(self, options: RestoreOptions) -> None:
         self._begin_operation("Restoring Backup Safely…")
         engine = RestoreEngine(cancel_event=self._cancel_event)
 
         def _worker() -> None:
             res = engine.run(
                 options,
-                progress_cb=lambda f, s: GLib.idle_add(self._update_progress, f, s),
+                progress_cb=self._throttled_progress_cb,
                 log_cb=lambda msg: GLib.idle_add(self._append_log, msg),
             )
             GLib.idle_add(self._finish_operation, res)
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _throttled_progress_cb(self, frac: float, text: str) -> None:
+        now = time.monotonic()
+        if frac not in (0.0, 1.0) and (now - self._last_progress_emit) < 0.25:
+            return
+        self._last_progress_emit = now
+        elapsed = int(max(now - self._op_start_time, 0))
+        mins, secs = divmod(elapsed, 60)
+        GLib.idle_add(self._update_progress, frac, f"{text}  •  elapsed {mins:02d}:{secs:02d}")
+
     def _begin_operation(self, title: str) -> None:
         self._is_running = True
+        self._op_start_time = time.monotonic()
+        self._last_progress_emit = 0.0
         self._cancel_event = threading.Event()
         self._last_result = None
         self._log_buf.set_text("")
@@ -575,6 +734,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._cancel_btn.set_sensitive(True)
         self._start_backup_btn.set_sensitive(False)
         self._start_restore_btn.set_sensitive(False)
+        self._verify_backup_btn.set_sensitive(False)
         self._stack.set_visible_child_name("progress")
 
     def _update_progress(self, frac: float, text: str) -> bool:
@@ -590,6 +750,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._cancel_btn.set_sensitive(False)
         self._start_backup_btn.set_sensitive(self._selected_drive is not None)
         self._start_restore_btn.set_sensitive(self._selected_backup is not None)
+        self._verify_backup_btn.set_sensitive(self._selected_backup is not None)
 
         if res.success:
             self._progress_title.set_label("Completed Successfully")

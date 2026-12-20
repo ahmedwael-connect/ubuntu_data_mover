@@ -90,7 +90,11 @@ def build_tar_exclude_args(options: BackupOptions) -> list[str]:
     return args
 
 
-def classify_home_entries(home_dir: Path, exclude_caches: bool = True) -> dict[BackupModuleId, list[str]]:
+def classify_home_entries(
+    home_dir: Path,
+    exclude_caches: bool = True,
+    custom_excludes: Optional[list[str]] = None,
+) -> dict[BackupModuleId, list[str]]:
     """Partition top-level entries of `home_dir` cleanly with zero duplication."""
     security: list[str] = []
     dotfiles_dev: list[str] = []
@@ -106,10 +110,11 @@ def classify_home_entries(home_dir: Path, exclude_caches: bool = True) -> dict[B
     sec_set = set(SECURITY_NAMES)
     internal_set = set(INTERNAL_EXCLUDES)
     cache_top_set = {".cache", ".npm"} if exclude_caches else set()
+    custom_set = set(custom_excludes or [])
 
     for entry in sorted(home_dir.iterdir(), key=lambda p: p.name.lower()):
         name = entry.name
-        if name in internal_set or name in cache_top_set:
+        if name in internal_set or name in cache_top_set or name in custom_set:
             continue
         if name in sec_set:
             security.append(name)
@@ -150,8 +155,16 @@ def _dir_size_bounded(path: Path, max_entries: int = 25000) -> int:
     return total
 
 
-def estimate_module_sizes(home_dir: Path, exclude_caches: bool = True) -> dict[BackupModuleId, int]:
-    classified = classify_home_entries(home_dir, exclude_caches=exclude_caches)
+def estimate_module_sizes(
+    home_dir: Path,
+    exclude_caches: bool = True,
+    custom_excludes: Optional[list[str]] = None,
+) -> dict[BackupModuleId, int]:
+    classified = classify_home_entries(
+        home_dir,
+        exclude_caches=exclude_caches,
+        custom_excludes=custom_excludes,
+    )
     estimates: dict[BackupModuleId, int] = {}
     for mod in (BackupModuleId.SECURITY, BackupModuleId.DOTFILES_DEV, BackupModuleId.HOME_FILES):
         estimates[mod] = sum(_dir_size_bounded(home_dir / name) for name in classified[mod])
@@ -177,13 +190,26 @@ def snapshot_existing_targets(
     relative_names: list[str],
     rollback_root: Path,
     log: LogFn,
+    max_dir_bytes: Optional[int] = None,
 ) -> int:
-    """Copy existing files/directories into rollback_root before overwriting."""
+    """Copy existing files/directories into rollback_root before overwriting.
+
+    If `max_dir_bytes` is provided, directories exceeding it are skipped with a
+    warning so rollback snapshots cannot exhaust root disk space.
+    """
     snapshotted = 0
     for rel in relative_names:
         src = target_home / rel
         if not src.exists() and not src.is_symlink():
             continue
+        if max_dir_bytes is not None and src.is_dir() and not src.is_symlink():
+            est = _dir_size_bounded(src, max_entries=50000)
+            if est > max_dir_bytes:
+                log(
+                    f"Skipping rollback snapshot of large folder '{rel}' "
+                    f"(>{max_dir_bytes // (1024 * 1024)} MB cap) to protect disk space."
+                )
+                continue
         dst = rollback_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -322,7 +348,22 @@ def _restore_home_subset(
     src = backup_dir / record.filename
     entries = record.extra.get("entries") or []
     if rollback_dir is not None and entries:
-        count = snapshot_existing_targets(target_home, entries, rollback_dir, log)
+        max_dir_bytes: Optional[int] = None
+        if record.id == BackupModuleId.HOME_FILES.value:
+            try:
+                st = os.statvfs(rollback_dir)
+                free_bytes = st.f_bavail * st.f_frsize
+                # Cap per-directory rollback copy at min(1 GB, 25% of free space)
+                max_dir_bytes = min(1024 * 1024 * 1024, max(free_bytes // 4, 0))
+            except OSError:
+                max_dir_bytes = 512 * 1024 * 1024
+        count = snapshot_existing_targets(
+            target_home,
+            entries,
+            rollback_dir,
+            log,
+            max_dir_bytes=max_dir_bytes,
+        )
         if count:
             log(f"Snapshotted {count} existing item(s) to rollback folder before restoring {record.id}")
 
@@ -737,6 +778,7 @@ def restore_system_gnome(
     skip_privileged: bool,
     cancel_event: threading.Event,
     log: LogFn,
+    apt_ref_dir: Optional[Path] = None,
 ) -> None:
     src = backup_dir / record.filename
     with tempfile.TemporaryDirectory(prefix="udm_rsys_") as td:
@@ -766,19 +808,67 @@ def restore_system_gnome(
             subprocess.run(["crontab", str(cron_file)], check=False)
             log("Restored user crontab")
 
-        # Restore privileged sysconfig
+        # Restore privileged sysconfig (old APT sources go to reference dir only)
         sys_tar = tdir / "sysconfig.tar"
         if sys_tar.is_file() and not skip_privileged:
             try:
-                cmd = build_privileged_cmd("restore-sysconfig")
+                extra_args = ["--apt-ref-dir", str(apt_ref_dir)] if apt_ref_dir else []
+                cmd = build_privileged_cmd("restore-sysconfig", extra_args)
                 with sys_tar.open("rb") as fh:
                     p = subprocess.run(cmd, stdin=fh, capture_output=True, check=False)
                 if p.returncode == 0:
-                    log("Restored system configs (/etc/hosts, Wi-Fi profiles, APT sources)")
+                    log("Restored /etc/hosts, Wi-Fi profiles, and custom systemd units.")
+                    if apt_ref_dir and apt_ref_dir.exists():
+                        log(f"Saved Ubuntu 24 APT sources for safe reference in {apt_ref_dir}")
                 else:
                     log(f"Warning: sysconfig restore returned {p.returncode}: {p.stderr.decode(errors='ignore')}")
             except Exception as exc:
                 log(f"Warning: sysconfig restore failed: {exc}")
+
+
+def restore_user_shell(source_shell: str, skip_privileged: bool, log: LogFn) -> None:
+    """Restore default login shell (e.g. zsh) if installed and different from current."""
+    if not source_shell:
+        return
+    import getpass
+    import pwd
+
+    try:
+        pw = pwd.getpwuid(os.getuid())
+        current_shell = pw.pw_shell
+        username = pw.pw_name
+    except Exception:
+        username = getpass.getuser()
+        current_shell = os.environ.get("SHELL", "")
+
+    if current_shell == source_shell:
+        return
+
+    shells_file = Path("/etc/shells")
+    allowed: set[str] = set()
+    if shells_file.is_file():
+        allowed = {
+            line.strip()
+            for line in shells_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+
+    if source_shell not in allowed or not os.access(source_shell, os.X_OK):
+        log(f"Note: previous login shell ({source_shell}) is not installed yet; run 'chsh -s {source_shell}' after installing it.")
+        return
+
+    if skip_privileged:
+        log(f"Note: skipping shell change to {source_shell} (unprivileged mode); run 'chsh -s {source_shell}'.")
+        return
+
+    try:
+        rc, _out, err = run_privileged_json("set-user-shell", ["--username", username, "--shell", source_shell])
+        if rc == 0:
+            log(f"Restored login shell to {source_shell} (takes effect on next login).")
+        else:
+            log(f"Warning: could not set login shell to {source_shell}: {err}")
+    except Exception as exc:
+        log(f"Warning: could not set login shell to {source_shell}: {exc}")
 
 
 def backup_home_module(

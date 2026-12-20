@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import pwd
 import shutil
 import socket
 import threading
@@ -43,50 +44,95 @@ from ubuntu_data_mover.core.modules import (
     backup_postgresql,
     backup_system_gnome,
     classify_home_entries,
+    estimate_module_sizes,
     restore_docker,
     restore_home_module,
     restore_packages,
     restore_postgresql,
     restore_system_gnome,
+    restore_user_shell,
 )
 
 ProgressCb = Callable[[float, str], None]
 LogCb = Callable[[str], None]
 
 
-def copy_tool_bundle_to_hdd(dest_mountpoint: Path, log: LogCb) -> Optional[Path]:
-    """Copy self-carrying tool bundle (.deb + install.sh + runnable source) onto the HDD."""
+def copy_tool_bundle_to_hdd(
+    dest_mountpoint: Path,
+    log: LogCb,
+    package_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Copy self-carrying tool bundle (.deb + install.sh + runnable source) onto the HDD.
+
+    Handles both the source repository layout (`<repo>/src/ubuntu_data_mover/...`)
+    and the installed `.deb` layout (`/usr/lib/ubuntu-data-mover/ubuntu_data_mover/...`).
+    """
     tool_dir = dest_mountpoint / TOOL_DIR_NAME
     try:
         tool_dir.mkdir(parents=True, exist_ok=True)
-        # Locate repo root or installed root
-        here = Path(__file__).resolve()
-        repo_root = here.parents[3]  # <root>/src/ubuntu_data_mover/core/engine.py
+        # Resolve package directory (ubuntu_data_mover/)
+        pkg_dir = package_root or Path(__file__).resolve().parents[1]
+        parent_dir = pkg_dir.parent  # either <repo>/src or /usr/lib/ubuntu-data-mover
 
-        # Copy prebuilt .deb if available
-        dist_dir = repo_root / "dist"
-        if dist_dir.is_dir():
-            for deb in dist_dir.glob("ubuntu-data-mover_*.deb"):
-                shutil.copy2(deb, tool_dir / deb.name)
+        is_repo_layout = parent_dir.name == "src" and (parent_dir.parent / "scripts").is_dir()
+        if is_repo_layout:
+            repo_root = parent_dir.parent
+            dist_dir = repo_root / "dist"
+            if dist_dir.is_dir():
+                for deb in dist_dir.glob("ubuntu-data-mover_*.deb"):
+                    shutil.copy2(deb, tool_dir / deb.name)
 
-        # Copy install.sh
-        install_sh = repo_root / "scripts" / "install.sh"
-        if install_sh.is_file():
-            dst_sh = tool_dir / "install.sh"
-            shutil.copy2(install_sh, dst_sh)
-            try:
-                os.chmod(dst_sh, 0o755)
-            except OSError:
-                pass
+            install_sh = repo_root / "scripts" / "install.sh"
+            if install_sh.is_file():
+                dst_sh = tool_dir / "install.sh"
+                shutil.copy2(install_sh, dst_sh)
+                try:
+                    os.chmod(dst_sh, 0o755)
+                except OSError:
+                    pass
 
-        # Copy runnable bundle for zero-install fallback
-        for rel_dir in ("src", "bin", "data"):
-            src_sub = repo_root / rel_dir
-            if src_sub.is_dir():
-                dst_sub = tool_dir / rel_dir
-                if dst_sub.exists():
-                    shutil.rmtree(dst_sub)
-                shutil.copytree(src_sub, dst_sub)
+            for rel_dir in ("src", "bin", "data"):
+                src_sub = repo_root / rel_dir
+                if src_sub.is_dir():
+                    dst_sub = tool_dir / rel_dir
+                    if dst_sub.exists():
+                        shutil.rmtree(dst_sub)
+                    shutil.copytree(src_sub, dst_sub)
+        else:
+            # Installed .deb layout: /usr/lib/ubuntu-data-mover/ubuntu_data_mover
+            src_out = tool_dir / "src" / "ubuntu_data_mover"
+            if src_out.exists():
+                shutil.rmtree(src_out)
+            src_out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(pkg_dir, src_out)
+
+            # Copy privileged helper from /usr/libexec or sibling bin/
+            helper_candidates = [
+                Path("/usr/libexec/ubuntu-data-mover-privileged"),
+                parent_dir / "bin" / "ubuntu-data-mover-privileged",
+            ]
+            for hsrc in helper_candidates:
+                if hsrc.is_file():
+                    bin_out = tool_dir / "bin"
+                    bin_out.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(hsrc, bin_out / "ubuntu-data-mover-privileged")
+                    break
+
+            data_src = parent_dir / "data"
+            if data_src.is_dir():
+                data_out = tool_dir / "data"
+                if data_out.exists():
+                    shutil.rmtree(data_out)
+                shutil.copytree(data_src, data_out)
+
+            install_sh = parent_dir / "scripts" / "install.sh"
+            if install_sh.is_file():
+                dst_sh = tool_dir / "install.sh"
+                shutil.copy2(install_sh, dst_sh)
+                try:
+                    os.chmod(dst_sh, 0o755)
+                except OSError:
+                    pass
 
         # Ensure bin helper executable (best-effort on NTFS/exFAT)
         helper_copy = tool_dir / "bin" / "ubuntu-data-mover-privileged"
@@ -158,8 +204,44 @@ class BackupEngine:
             return OperationResult(success=False, message="Encryption enabled, but passphrase is empty.")
 
         home_dir = options.source_home or Path.home()
+        selected = list(options.modules)
+
+        # Pre-flight HDD free-space check (conservative 0.75x compression estimate)
+        home_mods = [
+            m for m in selected
+            if m in (BackupModuleId.SECURITY, BackupModuleId.DOTFILES_DEV, BackupModuleId.HOME_FILES)
+        ]
+        if home_mods:
+            prog(0.0, "Checking destination free space...")
+            estimates = estimate_module_sizes(
+                home_dir,
+                exclude_caches=options.exclude_caches,
+                custom_excludes=options.custom_excludes,
+            )
+            est_total = sum(estimates.get(m, 0) for m in home_mods)
+            buffer_bytes = 512 * 1024 * 1024 if est_total >= 100 * 1024 * 1024 else 0
+            required_bytes = int(est_total * 0.75) + buffer_bytes
+            try:
+                st = os.statvfs(dest_mount)
+                free_bytes = int(st.f_bavail * st.f_frsize)
+            except OSError:
+                free_bytes = required_bytes  # cannot inspect; proceed
+            if free_bytes < required_bytes:
+                return OperationResult(
+                    success=False,
+                    message=(
+                        f"Insufficient space on {dest_mount}: estimated ~{format_bytes(required_bytes)} "
+                        f"needed, only {format_bytes(free_bytes)} free."
+                    ),
+                )
+            log(f"Free-space check OK: {format_bytes(free_bytes)} available (est. ~{format_bytes(required_bytes)} needed)")
+
         hostname = socket.gethostname()
         username = getpass.getuser()
+        try:
+            source_shell = pwd.getpwuid(os.getuid()).pw_shell
+        except Exception:
+            source_shell = os.environ.get("SHELL", "")
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_id = f"{hostname}_{timestamp}"
         backup_dir = dest_mount / BACKUPS_DIR_NAME / backup_id
@@ -171,9 +253,12 @@ class BackupEngine:
             write_passphrase_sentinel(backup_dir, options.passphrase)
             log("AES-256-CBC (PBKDF2 200k) encryption enabled.")
 
-        classified = classify_home_entries(home_dir, exclude_caches=options.exclude_caches)
-        selected = list(options.modules)
-        total_steps = max(len(selected) + 1, 1)
+        classified = classify_home_entries(
+            home_dir,
+            exclude_caches=options.exclude_caches,
+            custom_excludes=options.custom_excludes,
+        )
+        total_steps = max(len(selected) + (2 if options.verify_after_backup else 1), 1)
         records: list[ModuleRecord] = []
 
         try:
@@ -227,10 +312,12 @@ class BackupEngine:
                 source_hostname=hostname,
                 source_username=username,
                 source_uid=os.getuid(),
+                source_shell=source_shell,
                 encrypted=options.encrypt,
                 exclusions={
                     "exclude_caches": options.exclude_caches,
                     "exclude_dev_artifacts": options.exclude_dev_artifacts,
+                    "custom_excludes": list(options.custom_excludes),
                 },
                 modules=records,
                 backup_dir=backup_dir,
@@ -240,8 +327,24 @@ class BackupEngine:
             log(f"Manifest saved atomically: {backup_dir / MANIFEST_NAME}")
 
             if options.copy_tool_bundle:
-                prog(0.98, "Copying self-carrying tool bundle to drive...")
+                prog(0.94, "Copying self-carrying tool bundle to drive...")
                 copy_tool_bundle_to_hdd(dest_mount, log)
+
+            if options.verify_after_backup:
+                prog(0.96, "Verifying written archives (read-back SHA-256)...")
+                log("Running post-backup read-back verification...")
+                ver = RestoreEngine(self.cancel_event).verify_backup(
+                    backup_dir,
+                    passphrase=options.passphrase if options.encrypt else "",
+                    log_cb=log,
+                )
+                if not ver.success:
+                    return OperationResult(
+                        success=False,
+                        message=f"Backup written, but verification FAILED: {ver.message}",
+                        backup_dir=backup_dir,
+                        errors=ver.errors,
+                    )
 
             total_size = format_bytes(manifest.total_size_bytes)
             prog(1.0, f"Backup complete ({total_size})")
@@ -416,6 +519,7 @@ class RestoreEngine:
                         log,
                     )
                 elif rec.id == BackupModuleId.SYSTEM_GNOME.value:
+                    apt_ref_dir = report_dir / f"old_apt_sources_{stamp}"
                     restore_system_gnome(
                         rec,
                         backup_dir,
@@ -423,6 +527,7 @@ class RestoreEngine:
                         options.skip_privileged,
                         self.cancel_event,
                         log,
+                        apt_ref_dir=apt_ref_dir,
                     )
                 elif rec.id == BackupModuleId.POSTGRESQL.value:
                     restore_postgresql(
@@ -445,6 +550,12 @@ class RestoreEngine:
                         _byte_cb,
                     )
                 report_lines.append(f"[OK] {label} ({rec.filename})")
+
+            if manifest.source_shell and any(
+                r.id in (BackupModuleId.DOTFILES_DEV.value, BackupModuleId.SYSTEM_GNOME.value)
+                for r in selected_records
+            ):
+                restore_user_shell(manifest.source_shell, options.skip_privileged, log)
 
             report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
             prog(1.0, "Restore complete!")

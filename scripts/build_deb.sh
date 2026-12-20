@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.0.0"
+VERSION="1.1.0"
 PKG="ubuntu-data-mover"
 ARCH="all"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/udm_deb_XXXXXX")"
@@ -20,6 +20,7 @@ mkdir -p "$STAGE/usr/share/icons/hicolor/scalable/apps"
 # Application code
 cp -r "$ROOT/src/ubuntu_data_mover" "$STAGE/usr/lib/$PKG/"
 cp -r "$ROOT/scripts" "$STAGE/usr/lib/$PKG/" 2>/dev/null || true
+cp -r "$ROOT/data" "$STAGE/usr/lib/$PKG/" 2>/dev/null || true
 
 # Launcher wrappers
 cat > "$STAGE/usr/bin/ubuntu-data-mover" << 'EOF'

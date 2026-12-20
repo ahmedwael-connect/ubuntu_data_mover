@@ -90,7 +90,7 @@ def _cmd_backup_sysconfig(_args: argparse.Namespace) -> int:
     return 0 if proc.returncode in (0, 1) else proc.returncode
 
 
-def _cmd_restore_sysconfig(_args: argparse.Namespace) -> int:
+def _cmd_restore_sysconfig(args: argparse.Namespace) -> int:
     # Snapshot existing /etc/hosts before extracting
     hosts = Path("/etc/hosts")
     if hosts.is_file():
@@ -99,13 +99,66 @@ def _cmd_restore_sysconfig(_args: argparse.Namespace) -> int:
         backup_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(hosts, backup_dir / "hosts.bak")
 
-    proc = subprocess.run(
-        ["tar", "-C", "/", "--no-overwrite-dir", "-xf", "-"],
-        stdin=sys.stdin,
-        stdout=sys.stderr,
-        stderr=sys.stderr,
-        check=False,
-    )
+    apt_ref_dir = Path(args.apt_ref_dir) if args.apt_ref_dir else None
+    if apt_ref_dir is not None:
+        # Extract safely to a temp dir first so Ubuntu 24 APT sources never
+        # overwrite Ubuntu 26's /etc/apt/ directly.
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="udm_sys_restore_") as td:
+            tpath = Path(td)
+            proc = subprocess.run(
+                ["tar", "-C", str(tpath), "-xf", "-"],
+                stdin=sys.stdin,
+                stdout=sys.stderr,
+                stderr=sys.stderr,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return proc.returncode
+
+            for rel in ("etc/hosts", "etc/NetworkManager/system-connections", "etc/systemd/system"):
+                src = tpath / rel
+                dst = Path("/") / rel
+                if src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                elif src.is_dir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+
+            apt_saved = False
+            for rel in ("etc/apt/sources.list.d", "etc/apt/keyrings"):
+                src = tpath / rel
+                if src.exists():
+                    apt_ref_dir.mkdir(parents=True, exist_ok=True)
+                    dst = apt_ref_dir / Path(rel).name
+                    if src.is_dir():
+                        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(src, dst)
+                    apt_saved = True
+            if apt_saved:
+                print(f"Saved old APT sources for reference in {apt_ref_dir}", file=sys.stderr)
+    else:
+        proc = subprocess.run(
+            [
+                "tar",
+                "-C",
+                "/",
+                "--no-overwrite-dir",
+                "--exclude=etc/apt/sources.list.d",
+                "--exclude=etc/apt/keyrings",
+                "-xf",
+                "-",
+            ],
+            stdin=sys.stdin,
+            stdout=sys.stderr,
+            stderr=sys.stderr,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return proc.returncode
 
     nm_dir = Path("/etc/NetworkManager/system-connections")
     if nm_dir.is_dir():
@@ -122,6 +175,27 @@ def _cmd_restore_sysconfig(_args: argparse.Namespace) -> int:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+    return 0
+
+
+def _cmd_set_user_shell(args: argparse.Namespace) -> int:
+    username = (args.username or "").strip()
+    shell_path = (args.shell or "").strip()
+    if not username or not shell_path:
+        print("username and shell are required", file=sys.stderr)
+        return 1
+    shells_file = Path("/etc/shells")
+    if not shells_file.is_file():
+        print("/etc/shells not found", file=sys.stderr)
+        return 1
+    allowed = {line.strip() for line in shells_file.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")}
+    if shell_path not in allowed or not os.access(shell_path, os.X_OK):
+        print(f"Shell {shell_path} is not installed or not listed in /etc/shells", file=sys.stderr)
+        return 1
+    if not shutil.which("chsh"):
+        print("chsh not found", file=sys.stderr)
+        return 1
+    proc = subprocess.run(["chsh", "-s", shell_path, username], stdout=sys.stderr, stderr=sys.stderr, check=False)
     return proc.returncode
 
 
@@ -278,7 +352,12 @@ def main() -> int:
     sub.add_parser("dump-postgres")
     sub.add_parser("restore-postgres")
     sub.add_parser("backup-sysconfig")
-    sub.add_parser("restore-sysconfig")
+    p_rsys = sub.add_parser("restore-sysconfig")
+    p_rsys.add_argument("--apt-ref-dir", default="")
+
+    p_shell = sub.add_parser("set-user-shell")
+    p_shell.add_argument("--username", required=True)
+    p_shell.add_argument("--shell", required=True)
 
     p_bvol = sub.add_parser("backup-docker-volumes")
     p_bvol.add_argument("--volumes", default="")
@@ -298,6 +377,7 @@ def main() -> int:
         "restore-postgres": _cmd_restore_postgres,
         "backup-sysconfig": _cmd_backup_sysconfig,
         "restore-sysconfig": _cmd_restore_sysconfig,
+        "set-user-shell": _cmd_set_user_shell,
         "backup-docker-volumes": _cmd_backup_docker_volumes,
         "restore-docker-volumes": _cmd_restore_docker_volumes,
         "install-apt-packages": _cmd_install_apt_packages,

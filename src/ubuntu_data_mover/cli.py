@@ -53,9 +53,11 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         modules=_parse_modules(args.modules),
         exclude_caches=not args.no_exclude_caches,
         exclude_dev_artifacts=args.exclude_dev_artifacts,
+        custom_excludes=list(args.exclude or []),
         encrypt=args.encrypt,
         passphrase=passphrase,
         copy_tool_bundle=not args.no_copy_tool,
+        verify_after_backup=not args.no_verify_after,
         source_home=Path(args.source_home) if args.source_home else None,
         skip_privileged=args.skip_privileged,
     )
@@ -129,7 +131,9 @@ def main() -> int:
     p_bak.add_argument("--passphrase", default=None)
     p_bak.add_argument("--no-exclude-caches", action="store_true")
     p_bak.add_argument("--exclude-dev-artifacts", action="store_true")
+    p_bak.add_argument("--exclude", action="append", help="Top-level home folder/file name to exclude")
     p_bak.add_argument("--no-copy-tool", action="store_true")
+    p_bak.add_argument("--no-verify-after", action="store_true")
     p_bak.add_argument("--skip-privileged", action="store_true")
 
     p_ver = sub.add_parser("verify", help="Verify a backup's checksums and passphrase")
